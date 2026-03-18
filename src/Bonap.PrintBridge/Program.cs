@@ -197,6 +197,32 @@ app.MapGet("/printers", () =>
     return Results.Ok(printers);
 });
 
+app.MapGet("/routes", (IOptions<BridgeOptions> options) =>
+{
+    var routes = options.Value.Routes
+        .OrderBy(route => route.Key, StringComparer.OrdinalIgnoreCase)
+        .Select(route => new
+        {
+            key = route.Key,
+            description = route.Value.Description,
+            printerName = route.Value.PrinterName,
+            contentType = route.Value.ContentType,
+            autoCut = route.Value.AutoCut,
+            openDrawer = route.Value.OpenDrawer,
+            drawerPin = route.Value.DrawerPin,
+            drawerT1 = route.Value.DrawerT1,
+            drawerT2 = route.Value.DrawerT2
+        })
+        .ToArray();
+
+    return Results.Ok(new
+    {
+        workstationName = options.Value.WorkstationName,
+        defaultPrinterName = options.Value.DefaultPrinterName,
+        routes
+    });
+});
+
 app.MapGet("/logs/tail", (HttpRequest request) =>
 {
     var linesQuery = request.Query["lines"].FirstOrDefault();
@@ -216,107 +242,119 @@ app.MapGet("/logs/tail", (HttpRequest request) =>
     return Results.Text(string.Join(Environment.NewLine, lines), "text/plain", Encoding.UTF8);
 });
 
-app.MapPost("/print/raw", (RawPrintRequest request, IOptions<BridgeOptions> options, ILoggerFactory loggerFactory) =>
+app.MapPost("/jobs/print", (RoutedPrintRequest request, IOptions<BridgeOptions> options, ILoggerFactory loggerFactory) =>
 {
-    var logger = loggerFactory.CreateLogger("PrintRaw");
-
-    if (string.IsNullOrWhiteSpace(request.DataBase64))
-    {
-        return Results.BadRequest(new { ok = false, sent = false, error = "MISSING_BASE64_DATA" });
-    }
-
-    if (!string.Equals(request.ContentType, "raw-escpos", StringComparison.OrdinalIgnoreCase))
-    {
-        return Results.BadRequest(new { ok = false, sent = false, error = "INVALID_CONTENT_TYPE" });
-    }
-
+    var logger = loggerFactory.CreateLogger("Jobs");
     if (!OperatingSystem.IsWindows())
     {
-        logger.LogWarning("Raw printing is only supported on Windows.");
+        logger.LogWarning("Printing is only supported on Windows.");
         return Results.StatusCode(StatusCodes.Status501NotImplemented);
     }
 
     try
     {
-        var printerName = ResolvePrinterName(options.Value, request.PrinterName);
+        var route = ResolveRoute(options.Value, request.Route);
+        var printerName = ResolvePrinterName(options.Value, request.PrinterName, route);
+        EnsurePrinterExists(printerName);
 
-        var knownPrinters = PrinterInfoProvider.GetPrinterNames();
-        if (knownPrinters.Count > 0 && !knownPrinters.Any(name => string.Equals(name, printerName, StringComparison.OrdinalIgnoreCase)))
+        var payloadType = ResolveContentType(request.ContentType, route);
+        var autoCut = request.AutoCut ?? route?.AutoCut ?? false;
+        var openDrawer = request.OpenDrawer ?? route?.OpenDrawer ?? false;
+        var pin = request.Pin ?? route?.DrawerPin ?? options.Value.DefaultDrawerPin;
+        var t1 = request.T1 ?? route?.DrawerT1 ?? 25;
+        var t2 = request.T2 ?? route?.DrawerT2 ?? 250;
+        var jobName = string.IsNullOrWhiteSpace(request.JobName)
+            ? BuildJobName(request.Route, payloadType)
+            : request.JobName;
+
+        var jobBytes = BuildPrintPayload(payloadType, request, autoCut);
+        if (openDrawer)
         {
-            return Results.NotFound(new { ok = false, sent = false, error = "printer_not_found" });
+            jobBytes = AppendBytes(jobBytes, EscPos.AsBytes(EscPos.OpenDrawer(pin, t1, t2)));
         }
 
-        byte[] jobBytes;
-        try
-        {
-            jobBytes = Convert.FromBase64String(request.DataBase64);
-        }
-        catch (FormatException ex)
-        {
-            logger.LogWarning(ex, "Invalid base64 payload supplied to /print/raw.");
-            return Results.BadRequest(new { ok = false, sent = false, error = "INVALID_BASE64_DATA" });
-        }
-
-        var jobName = string.IsNullOrWhiteSpace(request.JobName) ? "Bonap.PrintBridge Document" : request.JobName;
-        var cutCommand = EscPos.AsBytes(EscPos.FullCut);
-        var finalJob = new byte[jobBytes.Length + cutCommand.Length];
-        Buffer.BlockCopy(jobBytes, 0, finalJob, 0, jobBytes.Length);
-        Buffer.BlockCopy(cutCommand, 0, finalJob, jobBytes.Length, cutCommand.Length);
-
-        var sent = RawPrinterHelper.SendBytesToPrinter(printerName, finalJob, jobName);
-
+        var sent = RawPrinterHelper.SendBytesToPrinter(printerName, jobBytes, jobName);
         return sent
-            ? Results.Ok(new { ok = true, sent = true })
-            : Results.Json(new { ok = false, sent = false, error = "Failed to send raw data to the printer." }, statusCode: StatusCodes.Status502BadGateway);
+            ? Results.Ok(new
+            {
+                ok = true,
+                sent = true,
+                route = request.Route,
+                printerName,
+                contentType = payloadType,
+                autoCut,
+                openDrawer
+            })
+            : Results.Json(new
+            {
+                ok = false,
+                sent = false,
+                route = request.Route,
+                printerName,
+                error = "Failed to send raw data to the printer."
+            }, statusCode: StatusCodes.Status502BadGateway);
+    }
+    catch (UnknownRouteException ex)
+    {
+        return Results.NotFound(new { ok = false, sent = false, error = ex.Message });
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { ok = false, sent = false, error = ex.Message });
+    }
+    catch (FormatException ex)
+    {
+        logger.LogWarning(ex, "Invalid base64 payload supplied to /jobs/print.");
+        return Results.BadRequest(new { ok = false, sent = false, error = "INVALID_BASE64_DATA" });
+    }
+    catch (ArgumentOutOfRangeException ex)
+    {
+        logger.LogWarning(ex, "Invalid drawer parameters provided to /jobs/print.");
+        return Results.BadRequest(new { ok = false, sent = false, error = ex.Message });
     }
     catch (Exception ex)
     {
-        logger.LogError(ex, "Failed to send raw print job.");
+        logger.LogError(ex, "Failed to send routed print job.");
         return Results.Json(new { ok = false, sent = false, error = ex.Message }, statusCode: StatusCodes.Status500InternalServerError);
     }
 });
 
+app.MapPost("/print/raw", (RawPrintRequest request, IOptions<BridgeOptions> options, ILoggerFactory loggerFactory) =>
+{
+    return ForwardToRoutedEndpoint(
+        new RoutedPrintRequest(
+            Route: null,
+            PrinterName: request.PrinterName,
+            JobName: request.JobName,
+            ContentType: request.ContentType,
+            DataBase64: request.DataBase64,
+            Text: null,
+            AutoCut: true,
+            OpenDrawer: false,
+            Pin: null,
+            T1: null,
+            T2: null),
+        options.Value,
+        loggerFactory);
+});
+
 app.MapPost("/print", (PrintRequest request, IOptions<BridgeOptions> options, ILoggerFactory loggerFactory) =>
 {
-    var logger = loggerFactory.CreateLogger("Print");
-    if (string.IsNullOrWhiteSpace(request.DataBase64))
-    {
-        return Results.BadRequest(new { error = "dataBase64 is required." });
-    }
-
-    if (!string.Equals(request.ContentType, "raw-escpos", StringComparison.OrdinalIgnoreCase))
-    {
-        return Results.BadRequest(new { error = "Unsupported contentType. Only 'raw-escpos' is accepted." });
-    }
-
-    if (!OperatingSystem.IsWindows())
-    {
-        logger.LogWarning("Raw printing is only supported on Windows.");
-        return Results.StatusCode(StatusCodes.Status501NotImplemented);
-    }
-
-    var printerName = ResolvePrinterName(options.Value, request.PrinterName);
-    byte[] jobBytes;
-
-    try
-    {
-        jobBytes = Convert.FromBase64String(request.DataBase64);
-    }
-    catch (FormatException)
-    {
-        return Results.BadRequest(new { error = "Invalid base64 payload." });
-    }
-
-    var jobName = string.IsNullOrWhiteSpace(request.JobName) ? "Bonap.PrintBridge Document" : request.JobName;
-    var cutCommand = EscPos.AsBytes(EscPos.FullCut);
-    var finalJob = new byte[jobBytes.Length + cutCommand.Length];
-    Buffer.BlockCopy(jobBytes, 0, finalJob, 0, jobBytes.Length);
-    Buffer.BlockCopy(cutCommand, 0, finalJob, jobBytes.Length, cutCommand.Length);
-
-    var sent = RawPrinterHelper.SendBytesToPrinter(printerName, finalJob, jobName);
-    return sent
-        ? Results.Ok(new { sent = true })
-        : Results.Problem("Failed to send raw data to the printer.", statusCode: StatusCodes.Status502BadGateway);
+    return ForwardToRoutedEndpoint(
+        new RoutedPrintRequest(
+            Route: null,
+            PrinterName: request.PrinterName,
+            JobName: request.JobName,
+            ContentType: request.ContentType,
+            DataBase64: request.DataBase64,
+            Text: null,
+            AutoCut: true,
+            OpenDrawer: false,
+            Pin: null,
+            T1: null,
+            T2: null),
+        options.Value,
+        loggerFactory);
 });
 
 app.MapPost("/drawer/open", (DrawerRequest request, IOptions<BridgeOptions> options, ILoggerFactory loggerFactory) =>
@@ -350,37 +388,21 @@ app.MapPost("/drawer/open", (DrawerRequest request, IOptions<BridgeOptions> opti
 
 app.MapPost("/receipt/print", (ReceiptRequest request, IOptions<BridgeOptions> options, ILoggerFactory loggerFactory) =>
 {
-    var logger = loggerFactory.CreateLogger("Receipt");
-    if (!OperatingSystem.IsWindows())
-    {
-        logger.LogWarning("Receipt printing is only supported on Windows.");
-        return Results.StatusCode(StatusCodes.Status501NotImplemented);
-    }
-
-    if (string.IsNullOrWhiteSpace(request.Text))
-    {
-        return Results.BadRequest(new { error = "Text is required." });
-    }
-
-    var printerName = ResolvePrinterName(options.Value, request.PrinterName);
-    var pin = request.Pin ?? options.Value.DefaultDrawerPin;
-
-    var builderEsc = new StringBuilder();
-    builderEsc.Append(EscPos.Initialize);
-    builderEsc.Append(request.Text);
-    builderEsc.Append('\n');
-    builderEsc.Append(EscPos.Feed(3));
-    builderEsc.Append(EscPos.FullCut);
-
-    if (request.OpenDrawer)
-    {
-        builderEsc.Append(EscPos.OpenDrawer(pin));
-    }
-
-    var sent = RawPrinterHelper.SendBytesToPrinter(printerName, EscPos.AsBytes(builderEsc.ToString()), "Bonap.PrintBridge Receipt");
-    return sent
-        ? Results.Ok(new { printed = true })
-        : Results.Problem("Failed to send receipt to printer.", statusCode: StatusCodes.Status502BadGateway);
+    return ForwardToRoutedEndpoint(
+        new RoutedPrintRequest(
+            Route: null,
+            PrinterName: request.PrinterName,
+            JobName: "Bonap.PrintBridge Receipt",
+            ContentType: "receipt-text",
+            DataBase64: null,
+            Text: request.Text,
+            AutoCut: true,
+            OpenDrawer: request.OpenDrawer,
+            Pin: request.Pin,
+            T1: null,
+            T2: null),
+        options.Value,
+        loggerFactory);
 });
 
 try
@@ -401,6 +423,69 @@ catch (Exception ex) when (
         httpPort ?? httpsPort ?? defaultPort,
         httpPort ?? httpsPort ?? defaultPort);
     return 1;
+}
+
+static IResult ForwardToRoutedEndpoint(RoutedPrintRequest request, BridgeOptions options, ILoggerFactory loggerFactory)
+{
+    var logger = loggerFactory.CreateLogger("Compatibility");
+    if (!OperatingSystem.IsWindows())
+    {
+        logger.LogWarning("Printing is only supported on Windows.");
+        return Results.StatusCode(StatusCodes.Status501NotImplemented);
+    }
+
+    try
+    {
+        var route = ResolveRoute(options, request.Route);
+        var printerName = ResolvePrinterName(options, request.PrinterName, route);
+        EnsurePrinterExists(printerName);
+
+        var payloadType = ResolveContentType(request.ContentType, route);
+        var autoCut = request.AutoCut ?? route?.AutoCut ?? false;
+        var openDrawer = request.OpenDrawer ?? route?.OpenDrawer ?? false;
+        var pin = request.Pin ?? route?.DrawerPin ?? options.DefaultDrawerPin;
+        var t1 = request.T1 ?? route?.DrawerT1 ?? 25;
+        var t2 = request.T2 ?? route?.DrawerT2 ?? 250;
+        var jobName = string.IsNullOrWhiteSpace(request.JobName)
+            ? BuildJobName(request.Route, payloadType)
+            : request.JobName;
+
+        var jobBytes = BuildPrintPayload(payloadType, request, autoCut);
+        if (openDrawer)
+        {
+            jobBytes = AppendBytes(jobBytes, EscPos.AsBytes(EscPos.OpenDrawer(pin, t1, t2)));
+        }
+
+        var sent = RawPrinterHelper.SendBytesToPrinter(printerName, jobBytes, jobName);
+        return sent
+            ? Results.Ok(new
+            {
+                ok = true,
+                sent = true,
+                printed = true,
+                printerName,
+                contentType = payloadType,
+                autoCut,
+                openDrawer
+            })
+            : Results.Problem("Failed to send raw data to the printer.", statusCode: StatusCodes.Status502BadGateway);
+    }
+    catch (UnknownRouteException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+    catch (FormatException)
+    {
+        return Results.BadRequest(new { error = "Invalid base64 payload." });
+    }
+    catch (ArgumentOutOfRangeException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
 }
 
 static bool CanBind(IPAddress ip, int port)
@@ -453,11 +538,16 @@ static bool IsAuthorized(HttpContext context, string? expectedToken)
     return string.Equals(providedToken, expectedToken, StringComparison.Ordinal);
 }
 
-static string ResolvePrinterName(BridgeOptions options, string? requestedPrinter)
+static string ResolvePrinterName(BridgeOptions options, string? requestedPrinter, PrintRouteOptions? route = null)
 {
     if (!string.IsNullOrWhiteSpace(requestedPrinter))
     {
         return requestedPrinter;
+    }
+
+    if (!string.IsNullOrWhiteSpace(route?.PrinterName))
+    {
+        return route.PrinterName;
     }
 
     if (!string.IsNullOrWhiteSpace(options.DefaultPrinterName))
@@ -472,6 +562,122 @@ static string ResolvePrinterName(BridgeOptions options, string? requestedPrinter
     }
 
     throw new InvalidOperationException("No printer specified and no default printer configured.");
+}
+
+static PrintRouteOptions? ResolveRoute(BridgeOptions options, string? routeKey)
+{
+    if (string.IsNullOrWhiteSpace(routeKey))
+    {
+        return null;
+    }
+
+    return options.Routes.TryGetValue(routeKey, out var route)
+        ? route
+        : throw new UnknownRouteException(routeKey);
+}
+
+static void EnsurePrinterExists(string printerName)
+{
+    var knownPrinters = PrinterInfoProvider.GetPrinterNames();
+    if (knownPrinters.Count > 0 && !knownPrinters.Any(name => string.Equals(name, printerName, StringComparison.OrdinalIgnoreCase)))
+    {
+        throw new InvalidOperationException($"Unknown printer '{printerName}'.");
+    }
+}
+
+static string ResolveContentType(string? requestedContentType, PrintRouteOptions? route)
+{
+    var payloadType = !string.IsNullOrWhiteSpace(requestedContentType)
+        ? requestedContentType
+        : route?.ContentType;
+
+    if (string.IsNullOrWhiteSpace(payloadType))
+    {
+        throw new InvalidOperationException("A content type is required either in the request or the route configuration.");
+    }
+
+    return payloadType.Trim().ToLowerInvariant();
+}
+
+static string BuildJobName(string? routeKey, string payloadType)
+{
+    return string.IsNullOrWhiteSpace(routeKey)
+        ? $"Bonap.PrintBridge {payloadType}"
+        : $"Bonap.PrintBridge {routeKey}";
+}
+
+static byte[] BuildPrintPayload(string payloadType, RoutedPrintRequest request, bool autoCut)
+{
+    return payloadType switch
+    {
+        "receipt-text" => BuildReceiptPayload(request.Text, autoCut),
+        "raw-escpos" => BuildBase64Payload(request.DataBase64, autoCut),
+        "raw-pass-through" => BuildBase64Payload(request.DataBase64, autoCut: false),
+        "zpl" => BuildTextOrBase64Payload(request.Text, request.DataBase64),
+        "epl" => BuildTextOrBase64Payload(request.Text, request.DataBase64),
+        "dpl" => BuildTextOrBase64Payload(request.Text, request.DataBase64),
+        _ => throw new InvalidOperationException($"Unsupported content type '{payloadType}'.")
+    };
+}
+
+static byte[] BuildReceiptPayload(string? text, bool autoCut)
+{
+    if (string.IsNullOrWhiteSpace(text))
+    {
+        throw new InvalidOperationException("Text is required.");
+    }
+
+    var builderEsc = new StringBuilder();
+    builderEsc.Append(EscPos.Initialize);
+    builderEsc.Append(text);
+    builderEsc.Append('\n');
+    builderEsc.Append(EscPos.Feed(3));
+
+    if (autoCut)
+    {
+        builderEsc.Append(EscPos.FullCut);
+    }
+
+    return EscPos.AsBytes(builderEsc.ToString());
+}
+
+static byte[] BuildBase64Payload(string? dataBase64, bool autoCut)
+{
+    if (string.IsNullOrWhiteSpace(dataBase64))
+    {
+        throw new InvalidOperationException("Base64 data is required.");
+    }
+
+    var payload = Convert.FromBase64String(dataBase64);
+    if (!autoCut)
+    {
+        return payload;
+    }
+
+    return AppendBytes(payload, EscPos.AsBytes(EscPos.FullCut));
+}
+
+static byte[] BuildTextOrBase64Payload(string? text, string? dataBase64)
+{
+    if (!string.IsNullOrWhiteSpace(dataBase64))
+    {
+        return Convert.FromBase64String(dataBase64);
+    }
+
+    if (!string.IsNullOrWhiteSpace(text))
+    {
+        return Encoding.UTF8.GetBytes(text);
+    }
+
+    throw new InvalidOperationException("Either text or base64 data is required.");
+}
+
+static byte[] AppendBytes(byte[] source, byte[] suffix)
+{
+    var finalJob = new byte[source.Length + suffix.Length];
+    Buffer.BlockCopy(source, 0, finalJob, 0, source.Length);
+    Buffer.BlockCopy(suffix, 0, finalJob, source.Length, suffix.Length);
+    return finalJob;
 }
 
 static string EnsureLogPath()
@@ -559,6 +765,19 @@ internal record ReceiptRequest(string? PrinterName, string Text, bool OpenDrawer
 
 internal record RawPrintRequest(string? PrinterName, string? JobName, string? ContentType, string? DataBase64);
 
+internal record RoutedPrintRequest(
+    string? Route,
+    string? PrinterName,
+    string? JobName,
+    string? ContentType,
+    string? DataBase64,
+    string? Text,
+    bool? AutoCut,
+    bool? OpenDrawer,
+    int? Pin,
+    int? T1,
+    int? T2);
+
 internal class BridgeOptions
 {
     public int Port { get; set; } = 49001;
@@ -572,4 +791,35 @@ internal class BridgeOptions
     public string? DefaultPrinterName { get; set; }
 
     public int DefaultDrawerPin { get; set; } = 0;
+
+    public string? WorkstationName { get; set; }
+
+    public Dictionary<string, PrintRouteOptions> Routes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+internal class PrintRouteOptions
+{
+    public string? Description { get; set; }
+
+    public string? PrinterName { get; set; }
+
+    public string? ContentType { get; set; }
+
+    public bool AutoCut { get; set; }
+
+    public bool OpenDrawer { get; set; }
+
+    public int? DrawerPin { get; set; }
+
+    public int? DrawerT1 { get; set; }
+
+    public int? DrawerT2 { get; set; }
+}
+
+internal sealed class UnknownRouteException : Exception
+{
+    public UnknownRouteException(string routeKey)
+        : base($"Unknown route '{routeKey}'.")
+    {
+    }
 }
